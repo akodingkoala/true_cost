@@ -2,7 +2,8 @@
 // on the page. Runs inside the web page as a content script.
 //
 // Strategy, from most to least reliable:
-//   1. JSON-LD structured data (schema.org "Product"), which most big stores include for Google
+//   1. JSON-LD structured data (schema.org "Product" or "ProductGroup"), which most
+//      big stores include for Google
 //   2. <meta> tags such as product:price:amount / og:price:amount
 //   3. (TODO) per-site CSS selectors for stores that have neither
 
@@ -29,14 +30,13 @@ function fromJsonLd() {
     const price = parsePrice(offer.price ?? offer.lowPrice);
     if (price == null) continue;
 
+    const wasPrice = findWasPrice(offer);
+
     return {
-      name: product.name || document.title,
+      name: product.groupName || product.name || document.title,
       price,
       currency: offer.priceCurrency || null,
-      // Some stores publish the "list"/"was" price they compare against.
-      claimedOriginalPrice: parsePrice(
-        offer.priceSpecification?.price ?? offer.highPrice ?? null
-      ),
+      claimedOriginalPrice: wasPrice != null && wasPrice > price ? wasPrice : null,
       source: "json-ld",
     };
   }
@@ -44,6 +44,7 @@ function fromJsonLd() {
 }
 
 // JSON-LD can be a single object, an array, or nested inside "@graph".
+// A "ProductGroup" is one item sold in several sizes/colors; each one is in "hasVariant".
 function findProduct(node) {
   if (!node || typeof node !== "object") return null;
   if (Array.isArray(node)) {
@@ -53,12 +54,46 @@ function findProduct(node) {
     }
     return null;
   }
-  const type = node["@type"];
-  if (type === "Product" || (Array.isArray(type) && type.includes("Product"))) {
+  if (isType(node, "ProductGroup")) {
+    const variant = pickVariant(node.hasVariant);
+    if (variant) return { ...variant, groupName: node.name };
+  }
+  if (isType(node, "Product") && node.offers) {
     return node;
   }
   if (node["@graph"]) return findProduct(node["@graph"]);
   return null;
+}
+
+function isType(node, name) {
+  const type = node["@type"];
+  return type === name || (Array.isArray(type) && type.includes(name));
+}
+
+// Pick the size/color the shopper selected (?variant=123 in the link), otherwise
+// the first one in stock, otherwise the first one.
+function pickVariant(variants) {
+  if (!Array.isArray(variants) || variants.length === 0) return null;
+  const selected = new URLSearchParams(location.search).get("variant");
+  const offerOf = (v) => (Array.isArray(v.offers) ? v.offers[0] : v.offers) || {};
+  return (
+    (selected && variants.find((v) => String(offerOf(v).url || "").includes(`variant=${selected}`))) ||
+    variants.find((v) => String(offerOf(v).availability || "").includes("InStock")) ||
+    variants[0]
+  );
+}
+
+// Stores mark the crossed-out "was" price with priceType "StrikethroughPrice"
+// (or "ListPrice"). Other price specifications (like unit prices) are ignored.
+function findWasPrice(offer) {
+  const specs = [].concat(offer.priceSpecification || []);
+  for (const spec of specs) {
+    const type = String(spec.priceType || "");
+    if (type.includes("StrikethroughPrice") || type.includes("ListPrice")) {
+      return parsePrice(spec.price);
+    }
+  }
+  return parsePrice(offer.highPrice);
 }
 
 function fromMetaTags() {

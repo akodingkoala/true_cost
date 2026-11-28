@@ -9,4 +9,5 @@ h1 { font-size: 16px; margin: 0 0 8px; }
 .verdict { margin-top: 10px; padding: 8px; border-radius: 6px; font-weight: 600; }
 .good { background: #e3f6e8; color: #17602f; }
 .warn { background: #fdecea; color: #8a1c12; }
+.info { background: #eef2f7; color: #2c3e57; font-weight: 500; }
 .muted { color: #777; font-size: 12px; }

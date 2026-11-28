@@ -1,47 +1,49 @@
 // Background service worker: owns the price-history database.
 //
-// Storage shape (chrome.storage.local):
-//   "history:<url>" -> {
-//     name, currency,
-//     firstSeen: { price, at },
-//     points: [{ price, claimedOriginalPrice, at }, ...]
-//   }
+// Storage shape:
+//   chrome.storage.local   "history:<productKey>" -> {
+//                             name, currency, store,
+//                             firstSeen: { price, at },
+//                             points: [{ price, claimedOriginalPrice, at }, ...]
+//                           }
+//   chrome.storage.session "tab:<tabId>" -> "history:<productKey>"
+//                           (which product each open tab is showing, so the popup can find it)
+//
+// productKey comes from the content script, e.g.
+//   "shopify:edikted.com:123:456"          (store reader: store + product + color/size)
+//   "https://www.target.com/p/..."         (general reader: link without ?query)
 
 const MIN_GAP_MS = 6 * 60 * 60 * 1000; // record at most one point every 6h per product, unless price changed
 
-// Products are keyed by the tab URL without query string or #hash
-// (strips most tracking params), so the popup can look up the same key.
-function productKey(rawUrl) {
-  const url = new URL(rawUrl);
-  url.search = "";
-  url.hash = "";
-  return url.toString();
-}
-
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  try {
-    if (msg.type === "PRICE_SEEN") {
-      const url = productKey(sender.tab.url);
-      recordPrice({ ...msg.payload, url }).then(() => sendResponse({ ok: true }));
-      return true; // keep the channel open for the async response
-    }
-    if (msg.type === "GET_HISTORY") {
-      getHistory(productKey(msg.url)).then(sendResponse);
-      return true;
-    }
-  } catch (err) {
-    console.error("True Cost:", err);
-    sendResponse(null);
+  if (msg.type === "PRICE_SEEN" && msg.payload?.productKey && sender.tab) {
+    const { productKey, ...info } = msg.payload;
+    const key = `history:${productKey}`;
+    Promise.all([
+      recordPrice(key, { ...info, store: new URL(sender.tab.url).hostname }),
+      chrome.storage.session.set({ [`tab:${sender.tab.id}`]: key }),
+    ])
+      .then(() => sendResponse({ ok: true }))
+      .catch((err) => {
+        console.error("True Cost:", err);
+        sendResponse({ ok: false });
+      });
+    return true; // keep the channel open for the async response
   }
 });
 
-async function recordPrice({ url, name, price, currency, claimedOriginalPrice, seenAt }) {
-  const key = `history:${url}`;
+// Forget a tab's product when the tab is closed.
+chrome.tabs.onRemoved.addListener((tabId) => {
+  chrome.storage.session.remove(`tab:${tabId}`);
+});
+
+async function recordPrice(key, { name, price, currency, claimedOriginalPrice, store, seenAt }) {
   const { [key]: existing } = await chrome.storage.local.get(key);
 
   const entry = existing || {
     name,
     currency,
+    store,
     firstSeen: { price, at: seenAt },
     points: [],
   };
@@ -55,10 +57,4 @@ async function recordPrice({ url, name, price, currency, claimedOriginalPrice, s
     entry.name = name;
     await chrome.storage.local.set({ [key]: entry });
   }
-}
-
-async function getHistory(url) {
-  const key = `history:${url}`;
-  const { [key]: entry } = await chrome.storage.local.get(key);
-  return entry || null;
 }
