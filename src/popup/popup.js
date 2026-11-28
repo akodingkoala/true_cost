@@ -3,6 +3,10 @@
 
 const content = document.getElementById("content");
 
+// How long we watch a price before judging whether a "was" price is honest.
+const MIN_DAYS_TO_JUDGE = 14;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
 render().catch((err) => {
   // Never leave the popup stuck on "Loading…" — show what went wrong instead.
   content.innerHTML = `<p>Something went wrong.</p><p class="muted">${escapeHtml(err.message || err)}</p>`;
@@ -16,17 +20,14 @@ async function render() {
     return;
   }
 
-  // Read the saved history straight from storage (same key format the
-  // background worker uses: "history:" + URL without ?query or #hash).
-  const url = new URL(tab.url);
-  url.search = "";
-  url.hash = "";
-  const key = `history:${url}`;
-  const { [key]: history } = await chrome.storage.local.get(key);
+  // The background worker remembers which product this tab is showing.
+  const tabKey = `tab:${tab.id}`;
+  const { [tabKey]: key } = await chrome.storage.session.get(tabKey);
+  const { [key]: history } = key ? await chrome.storage.local.get(key) : {};
 
   if (!history || history.points.length === 0) {
-    content.innerHTML = `<p>No price recorded for this page yet.</p>
-      <p class="muted">Visit product pages and True Cost will start building their history.</p>`;
+    content.innerHTML = `<p>No price found on this page yet.</p>
+      <p class="muted">If this is a product page, try refreshing it. True Cost reads the price when the page loads.</p>`;
     return;
   }
 
@@ -35,15 +36,27 @@ async function render() {
   const prices = points.map((p) => p.price);
   const lowest = Math.min(...prices);
   const highest = Math.max(...prices);
-  const fmt = (n) => (n == null ? "—" : `${history.currency || "$"} ${n.toFixed(2)}`);
+  const fmt = makeFormatter(history.currency);
+  const claimed = current.claimedOriginalPrice;
+  const sinceDate = formatDate(history.firstSeen.at);
+  const daysTracked = Math.floor((Date.now() - history.firstSeen.at) / DAY_MS);
+  const enoughHistory = daysTracked >= MIN_DAYS_TO_JUDGE;
 
-  // The key check: is the store's "original" price higher than anything we've actually seen?
+  // Be fair to the store: only call a discount fake once we've watched the price
+  // long enough. Until then, just say what the store claims and that we can't confirm it yet.
   let verdict = "";
-  if (current.claimedOriginalPrice && current.claimedOriginalPrice > highest) {
-    verdict = `<div class="verdict warn">Store claims it was ${fmt(current.claimedOriginalPrice)},
-      but the highest price we've seen is ${fmt(highest)}.</div>`;
-  } else if (current.price <= lowest) {
-    verdict = `<div class="verdict good">Lowest price we've recorded.</div>`;
+  if (claimed && !enoughHistory) {
+    verdict = `<div class="verdict info">The store says this was ${fmt(claimed)}.
+      We've only tracked it since ${sinceDate}, so we can't confirm that yet.
+      Check back. We'll know more after ${MIN_DAYS_TO_JUDGE} days.</div>`;
+  } else if (claimed && claimed > highest) {
+    verdict = `<div class="verdict warn">In ${daysTracked} days of tracking, we've never seen it at
+      ${fmt(claimed)}. The highest price we saw was ${fmt(highest)}.</div>`;
+  } else if (claimed) {
+    const when = formatDate(points.find((p) => p.price >= claimed)?.at);
+    verdict = `<div class="verdict good">Looks like a real discount: we saw it at ${fmt(claimed)} or more on ${when}.</div>`;
+  } else if (enoughHistory && current.price <= lowest) {
+    verdict = `<div class="verdict good">Lowest price in ${daysTracked} days of tracking.</div>`;
   }
 
   content.innerHTML = `
@@ -54,8 +67,23 @@ async function render() {
     <div class="row"><span>Highest seen</span><span>${fmt(highest)}</span></div>
     <div class="row"><span>Store's "was" price</span><span>${fmt(current.claimedOriginalPrice)}</span></div>
     ${verdict}
-    <p class="muted">Tracking since ${new Date(history.firstSeen.at).toLocaleDateString()} · ${points.length} data points</p>
+    <p class="muted">Tracking since ${sinceDate} · ${points.length} ${points.length === 1 ? "price check" : "price checks"}</p>
   `;
+}
+
+// 40.6 -> "$40.60" (or "€40.60", "£40.60" depending on the store's currency).
+function makeFormatter(currency) {
+  let nf;
+  try {
+    nf = new Intl.NumberFormat(undefined, { style: "currency", currency: currency || "USD" });
+  } catch {
+    nf = new Intl.NumberFormat(undefined, { style: "currency", currency: "USD" });
+  }
+  return (n) => (n == null ? "—" : nf.format(n));
+}
+
+function formatDate(ms) {
+  return ms ? new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }) : "an earlier visit";
 }
 
 function escapeHtml(s) {
